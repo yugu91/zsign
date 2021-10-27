@@ -2,238 +2,8 @@
 #include "common/json.h"
 #include "archo.h"
 #include "signing.h"
-#include <sstream>
 
-size_t execSegLimit = 0;
-
-static inline void put(std::streambuf& stream, const void* data, size_t size) {
-    stream.sputn(static_cast<const char*>(data), size);
-}
-
-struct EntitlementValue
-{
-    enum Type
-    {
-        Boolean = 0x01,
-        String = 0x0c,
-    };
-
-    Type type;
-    uint8_t length; // Excludes .type and .length
-    std::string value;
-
-    EntitlementValue(Type type, std::string value) : type(type), length(value.length()), value(value)
-    {
-    }
-
-    uint8_t totalLength()
-    {
-        return this->length + 2;
-    }
-
-    std::string data()
-    {
-        std::stringbuf data;
-
-        put(data, (char*)& this->type, 1);
-        put(data, (char*)& this->length, 1);
-        
-        if (this->type == EntitlementValue::Type::Boolean) {
-            if (this->value == "0") {
-                char c_empty = '\0';
-                const void * tmp = &c_empty;
-                put(data, tmp, 1);
-            } else {
-                char c_empty = '\1';
-                const void * tmp = &c_empty;
-                put(data, tmp, 1);
-            }
-        } else {
-            put(data, this->value.c_str(), this->value.length());
-        }
-
-        return data.str();
-    }
-};
-
-struct EntitlementBlob
-{
-    uint8_t padding = 0x30;
-    uint8_t length; // Excludes .padding and .length
-
-    EntitlementValue key;
-    std::vector<EntitlementValue> values;
-
-    EntitlementBlob(std::string key, std::string v) : key(EntitlementValue::Type::String, key)
-    {
-        EntitlementValue value(EntitlementValue::Type::String, v);
-        this->values.push_back(value);
-
-        this->length = this->key.totalLength() + value.totalLength();
-    }
-
-    EntitlementBlob(std::string key, bool v) : key(EntitlementValue::Type::String, key)
-    {
-//        EntitlementValue value(EntitlementValue::Type::Boolean, v ? "\1" : "\0");
-        EntitlementValue value(EntitlementValue::Type::Boolean, v ? "1" : "0");
-        this->values.push_back(value);
-
-        this->length = this->key.totalLength() + value.totalLength();
-    }
-
-    EntitlementBlob(std::string key, std::vector<std::string> values) : key(EntitlementValue::Type::String, key), isArray(true)
-    {
-        int8_t valuesLength = 0;
-        for (auto& value : values)
-        {
-            EntitlementValue entitlementValue(EntitlementValue::Type::String, value);
-            this->values.push_back(entitlementValue);
-
-            valuesLength += entitlementValue.totalLength();
-        }
-
-        this->length = this->key.totalLength() + valuesLength + 2; // Arrays require 2 extra bytes.
-    }
-
-    uint8_t totalLength()
-    {
-        return this->length + 2;
-    }
-
-    std::string data()
-    {
-        std::stringbuf data;
-        put(data, (char*)& this->padding, 1);
-        put(data, (char*)& this->length, 1);
-        put(data, this->key.data().data(), this->key.totalLength());
-
-        if (this->isArray)
-        {
-            // Arrays need 2 extra bytes:
-            // - 0x30
-            // - Total length of all values in array (including their 2 byte headers)
-
-            int8_t padding = 0x30;
-            int8_t length = 0;
-
-            for (auto& value : this->values)
-            {
-                length += value.totalLength();
-            }
-
-            put(data, (char*)& padding, 1);
-            put(data, (char*)& length, 1);
-        }
-
-        for (auto& value : this->values)
-        {
-            put(data, value.data().data(), value.totalLength());
-        }
-
-        return data.str();
-    }
-
-private:
-    bool isArray = false;
-};
-
-struct EntitlementsSuperBlob
-{
-    uint32_t magic = MAGIC_EMBEDDED_ENTITLEMENTS_DER;
-    uint32_t length; // Total length, _including_ .magic and .length
-
-    uint8_t byte1 = 0x31;
-    uint8_t byte2;
-
-    uint16_t blobsLength;
-    std::vector<EntitlementBlob> blobs;
-
-    EntitlementsSuperBlob(std::vector<EntitlementBlob> blobs) : blobs(blobs)
-    {
-        uint32_t blobsLength = 0;
-        for (auto& blob : blobs)
-        {
-            blobsLength += blob.totalLength();
-        }
-
-        this->blobsLength = blobsLength;
-
-        if (this->blobsLength > UCHAR_MAX)
-        {
-            this->length = blobsLength + 10 + 2; // blobsLength is > 255, so we need 2 bytes to encode it.
-            this->byte2 = 0x82;
-        }
-        else
-        {
-            this->length = blobsLength + 10 + 1; // blobsLength is <= 255, so we only need 1 byte to encode it.
-            this->byte2 = 0x81;
-        }
-    }
-
-    std::string data()
-    {
-        std::stringbuf data;
-
-        uint32_t swappedMagic = BE(this->magic);
-        uint32_t swappedLength = BE(this->length);
-
-        put(data, (char*)& swappedMagic, 4);
-        put(data, (char*)& swappedLength, 4);
-        put(data, (char*)& this->byte1, 1);
-        put(data, (char*)& this->byte2, 1);
-
-        if (this->blobsLength > UCHAR_MAX)
-        {
-            uint32_t swappedBlobsLength = BE(this->blobsLength);
-            put(data, (char*)& swappedBlobsLength, 2);
-        }
-        else
-        {
-            put(data, (char*)& this->blobsLength, 1);
-        }
-
-        for (auto& blob : this->blobs)
-        {
-            put(data, blob.data().data(), blob.totalLength());
-        }
-
-        return data.str();
-    }
-};
-
-void parseEntitlement(std::vector<EntitlementBlob> &entitlementBlobs, JValue jvInfo) {
-    if (!jvInfo.isNull()) {
-        std::vector<string> keys;
-        bool get_keys = jvInfo.keys(keys);
-        if (get_keys) {
-            for (auto iter = keys.begin(); iter != keys.end(); iter++) {
-                string key = *iter;
-                if (jvInfo[key].isString()) {
-                    string value = jvInfo[key].asString();
-                    EntitlementBlob blob(key, value);
-                    entitlementBlobs.push_back(blob);
-                } else if (jvInfo[key].isBool()) {
-                    bool value = jvInfo[key].asBool();
-                    EntitlementBlob blob(key, value);
-                    entitlementBlobs.push_back(blob);
-                } else if (jvInfo[key].isArray()) {
-                    std::vector<std::string> values;
-                    for (size_t i = 0; i < jvInfo[key].size(); i++)
-                    {
-                        JValue jvSubNode = jvInfo[key][i];
-                        values.push_back(jvSubNode.asString());
-                    }
-                    EntitlementBlob blob(key, values);
-                    entitlementBlobs.push_back(blob);
-                }
-            }
-            
-            ZLog::PrintV("Entitlement Plist Parse Successfully\n");
-        } else {
-            ZLog::PrintV("Entitlement Plist Parse failed, reason: get keys error\n");
-        }
-    }
-}
+static uint64_t execSegLimit = 0;
 
 ZArchO::ZArchO()
 {
@@ -264,6 +34,11 @@ bool ZArchO::Init(uint8_t *pBase, uint32_t uLength)
 	m_uLength = uLength;
 	m_uCodeLength = (uLength % 16 == 0) ? uLength : uLength + 16 - (uLength % 16);
 	m_pHeader = (mach_header *)m_pBase;
+	if (MH_MAGIC != m_pHeader->magic && MH_CIGAM != m_pHeader->magic && MH_MAGIC_64 != m_pHeader->magic && MH_CIGAM_64 != m_pHeader->magic)
+	{
+		return false;
+	}
+
 	m_b64 = (MH_MAGIC_64 == m_pHeader->magic || MH_CIGAM_64 == m_pHeader->magic) ? true : false;
 	m_bBigEndian = (MH_CIGAM == m_pHeader->magic || MH_CIGAM_64 == m_pHeader->magic) ? true : false;
 	m_uHeaderSize = m_b64 ? sizeof(mach_header_64) : sizeof(mach_header);
@@ -512,18 +287,18 @@ void ZArchO::PrintInfo()
 	ZLog::PrintV("\tCodeLength: \t%d (%s)\n", m_uCodeLength, FormatSize(m_uCodeLength).c_str());
 	ZLog::PrintV("\tSignLength: \t%d (%s)\n", m_uSignLength, FormatSize(m_uSignLength).c_str());
 	ZLog::PrintV("\tSpareLength: \t%d (%s)\n", m_uLength - m_uCodeLength - m_uSignLength, FormatSize(m_uLength - m_uCodeLength - m_uSignLength).c_str());
-	
+
 	uint8_t *pLoadCommand = m_pBase + m_uHeaderSize;
 	for (uint32_t i = 0; i < BO(m_pHeader->ncmds); i++)
 	{
 		load_command *plc = (load_command *)pLoadCommand;
 		if (LC_VERSION_MIN_IPHONEOS == BO(plc->cmd))
 		{
-			ZLog::PrintV("\tMIN_IPHONEOS: \t0x%x\n", *((uint32_t*)(pLoadCommand + sizeof(load_command))));
+			ZLog::PrintV("\tMIN_IPHONEOS: \t0x%x\n", *((uint32_t *)(pLoadCommand + sizeof(load_command))));
 		}
-		else if(LC_RPATH == BO(plc->cmd))
+		else if (LC_RPATH == BO(plc->cmd))
 		{
-			ZLog::PrintV("\tLC_RPATH: \t%s\n", (char*)(pLoadCommand + sizeof(load_command) + 4));
+			ZLog::PrintV("\tLC_RPATH: \t%s\n", (char *)(pLoadCommand + sizeof(load_command) + 4));
 		}
 		pLoadCommand += BO(plc->cmdsize);
 	}
@@ -547,7 +322,7 @@ void ZArchO::PrintInfo()
 		pLoadCommand += BO(plc->cmdsize);
 	}
 
-	if(bHasWeakDylib)
+	if (bHasWeakDylib)
 	{
 		ZLog::PrintV("\tLC_LOAD_WEAK_DYLIB: \n");
 		pLoadCommand = m_pBase + m_uHeaderSize;
@@ -593,30 +368,17 @@ bool ZArchO::BuildCodeSignature(ZSignAsset *pSignAsset, bool bForce, const strin
 {
 	string strRequirementsSlot;
 	string strEntitlementsSlot;
-	string strEntitlementsDerFormatSlot;
+	string strDerEntitlementsSlot;
 
-	string emptyEntitlementStr = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict/>\n</plist>\n";
+	string strEmptyEntitlements = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict/>\n</plist>\n";
 	SlotBuildRequirements(strBundleId, pSignAsset->m_strSubjectCN, strRequirementsSlot);
-	SlotBuildEntitlements(IsExecute() ? pSignAsset->m_strEntitlementsData : emptyEntitlementStr, strEntitlementsSlot);
-
-	if (IsExecute() && !pSignAsset->m_strEntitlementsData.empty()) {
-        std::vector<EntitlementBlob> entitlementBlobs;
-        
-        //parse entitlementDataStr to entitlementBlobs
-        JValue jvInfo;
-        jvInfo.readPList(pSignAsset->m_strEntitlementsData);
-        parseEntitlement(entitlementBlobs, jvInfo);
-        EntitlementsSuperBlob superBlob(entitlementBlobs);
-        
-        //
-        strEntitlementsDerFormatSlot.clear();
-        strEntitlementsDerFormatSlot.append(superBlob.data().data(), superBlob.data().size());
-    }
+	SlotBuildEntitlements(IsExecute() ? pSignAsset->m_strEntitlementsData : strEmptyEntitlements, strEntitlementsSlot);
+	SlotBuildDerEntitlements(IsExecute() ? pSignAsset->m_strEntitlementsData : "", strDerEntitlementsSlot);
 
 	string strRequirementsSlotSHA1;
 	string strRequirementsSlotSHA256;
-	if(strRequirementsSlot.empty())
-	{//empty
+	if (strRequirementsSlot.empty())
+	{ //empty
 		strRequirementsSlotSHA1.append(20, 0);
 		strRequirementsSlotSHA256.append(32, 0);
 	}
@@ -624,11 +386,11 @@ bool ZArchO::BuildCodeSignature(ZSignAsset *pSignAsset, bool bForce, const strin
 	{
 		SHASum(strRequirementsSlot, strRequirementsSlotSHA1, strRequirementsSlotSHA256);
 	}
-	
+
 	string strEntitlementsSlotSHA1;
 	string strEntitlementsSlotSHA256;
-	if(strEntitlementsSlot.empty())
-	{//empty
+	if (strEntitlementsSlot.empty())
+	{ //empty
 		strEntitlementsSlotSHA1.append(20, 0);
 		strEntitlementsSlotSHA256.append(32, 0);
 	}
@@ -637,14 +399,17 @@ bool ZArchO::BuildCodeSignature(ZSignAsset *pSignAsset, bool bForce, const strin
 		SHASum(strEntitlementsSlot, strEntitlementsSlotSHA1, strEntitlementsSlotSHA256);
 	}
 
-	string strEntitlementsDerSHA1;
-    string strEntitlementsDerSHA256;
-    if (strEntitlementsDerFormatSlot.empty()) {//empty
-        strEntitlementsDerSHA1.append(20, 0);
-        strEntitlementsDerSHA256.append(32, 0);
-    } else {
-        SHASum(strEntitlementsDerFormatSlot, strEntitlementsDerSHA1, strEntitlementsDerSHA256);
-    }
+	string strDerEntitlementsSlotSHA1;
+	string strDerEntitlementsSlotSHA256;
+	if (strDerEntitlementsSlot.empty())
+	{ //empty
+		strDerEntitlementsSlotSHA1.append(20, 0);
+		strDerEntitlementsSlotSHA256.append(32, 0);
+	}
+	else
+	{
+		SHASum(strDerEntitlementsSlot, strDerEntitlementsSlotSHA1, strDerEntitlementsSlotSHA256);
+	}
 
 	uint8_t *pCodeSlots1Data = NULL;
 	uint8_t *pCodeSlots256Data = NULL;
@@ -656,7 +421,8 @@ bool ZArchO::BuildCodeSignature(ZSignAsset *pSignAsset, bool bForce, const strin
 	}
 
 	uint64_t execSegFlags = 0;
-	if (strstr(strEntitlementsSlot.data() + 8, "<key>get-task-allow</key>") != NULL) {
+	if (NULL != strstr(strEntitlementsSlot.data() + 8, "<key>get-task-allow</key>"))
+	{
 		// TODO: Check if get-task-allow is actually set to true
 		execSegFlags = CS_EXECSEG_MAIN_BINARY | CS_EXECSEG_ALLOW_UNSIGNED;
 	}
@@ -664,14 +430,47 @@ bool ZArchO::BuildCodeSignature(ZSignAsset *pSignAsset, bool bForce, const strin
 	string strCMSSignatureSlot;
 	string strCodeDirectorySlot;
 	string strAltnateCodeDirectorySlot;
-	SlotBuildCodeDirectory(false, m_pBase, m_uCodeLength, pCodeSlots1Data, uCodeSlots1DataLength, execSegLimit, execSegFlags, strBundleId, pSignAsset->m_strTeamId, strInfoPlistSHA1, strRequirementsSlotSHA1, strCodeResourcesSHA1, strEntitlementsSlotSHA1, strEntitlementsDerSHA1, IsExecute(), strCodeDirectorySlot);
-	SlotBuildCodeDirectory(true, m_pBase, m_uCodeLength, pCodeSlots256Data, uCodeSlots256DataLength, execSegLimit, execSegFlags, strBundleId, pSignAsset->m_strTeamId, strInfoPlistSHA256, strRequirementsSlotSHA256, strCodeResourcesSHA256, strEntitlementsSlotSHA256, strEntitlementsDerSHA256, IsExecute(), strAltnateCodeDirectorySlot);
-	SlotBuildCMSSignature(pSignAsset, strCodeDirectorySlot, strAltnateCodeDirectorySlot, strCMSSignatureSlot);
+	SlotBuildCodeDirectory(true,
+						   m_pBase,
+						   m_uCodeLength,
+						   pCodeSlots256Data,
+						   uCodeSlots256DataLength,
+						   execSegLimit,
+						   execSegFlags,
+						   strBundleId,
+						   pSignAsset->m_strTeamId,
+						   strInfoPlistSHA256,
+						   strRequirementsSlotSHA256,
+						   strCodeResourcesSHA256,
+						   strEntitlementsSlotSHA256,
+						   strDerEntitlementsSlotSHA256,
+						   IsExecute(),
+						   strCodeDirectorySlot);
+	SlotBuildCodeDirectory(false,
+						   m_pBase,
+						   m_uCodeLength,
+						   pCodeSlots1Data,
+						   uCodeSlots1DataLength,
+						   execSegLimit,
+						   execSegFlags,
+						   strBundleId,
+						   pSignAsset->m_strTeamId,
+						   strInfoPlistSHA1,
+						   strRequirementsSlotSHA1,
+						   strCodeResourcesSHA1,
+						   strEntitlementsSlotSHA1,
+						   strDerEntitlementsSlotSHA1,
+						   IsExecute(),
+						   strAltnateCodeDirectorySlot);
+	SlotBuildCMSSignature(pSignAsset,
+						  strCodeDirectorySlot,
+						  strAltnateCodeDirectorySlot,
+						  strCMSSignatureSlot);
 
 	uint32_t uCodeDirectorySlotLength = (uint32_t)strCodeDirectorySlot.size();
 	uint32_t uRequirementsSlotLength = (uint32_t)strRequirementsSlot.size();
 	uint32_t uEntitlementsSlotLength = (uint32_t)strEntitlementsSlot.size();
-	uint32_t uEntitlementsDerLength = (uint32_t)strEntitlementsDerFormatSlot.size();
+	uint32_t uDerEntitlementsLength = (uint32_t)strDerEntitlementsSlot.size();
 	uint32_t uAltnateCodeDirectorySlotLength = (uint32_t)strAltnateCodeDirectorySlot.size();
 	uint32_t uCMSSignatureSlotLength = (uint32_t)strCMSSignatureSlot.size();
 
@@ -679,12 +478,18 @@ bool ZArchO::BuildCodeSignature(ZSignAsset *pSignAsset, bool bForce, const strin
 	uCodeSignBlobCount += (uCodeDirectorySlotLength > 0) ? 1 : 0;
 	uCodeSignBlobCount += (uRequirementsSlotLength > 0) ? 1 : 0;
 	uCodeSignBlobCount += (uEntitlementsSlotLength > 0) ? 1 : 0;
-	uCodeSignBlobCount += (uEntitlementsDerLength > 0) ? 1 : 0;
+	uCodeSignBlobCount += (uDerEntitlementsLength > 0) ? 1 : 0;
 	uCodeSignBlobCount += (uAltnateCodeDirectorySlotLength > 0) ? 1 : 0;
 	uCodeSignBlobCount += (uCMSSignatureSlotLength > 0) ? 1 : 0;
 
 	uint32_t uSuperBlobHeaderLength = sizeof(CS_SuperBlob) + uCodeSignBlobCount * sizeof(CS_BlobIndex);
-	uint32_t uCodeSignLength = uSuperBlobHeaderLength + uCodeDirectorySlotLength + uRequirementsSlotLength + uEntitlementsSlotLength + uEntitlementsDerLength + uAltnateCodeDirectorySlotLength + uCMSSignatureSlotLength;
+	uint32_t uCodeSignLength = uSuperBlobHeaderLength +
+							   uCodeDirectorySlotLength +
+							   uRequirementsSlotLength +
+							   uEntitlementsSlotLength +
+							   uDerEntitlementsLength +
+							   uAltnateCodeDirectorySlotLength +
+							   uCMSSignatureSlotLength;
 
 	vector<CS_BlobIndex> arrBlobIndexes;
 	if (uCodeDirectorySlotLength > 0)
@@ -708,24 +513,25 @@ bool ZArchO::BuildCodeSignature(ZSignAsset *pSignAsset, bool bForce, const strin
 		blob.offset = BE(uSuperBlobHeaderLength + uCodeDirectorySlotLength + uRequirementsSlotLength);
 		arrBlobIndexes.push_back(blob);
 	}
-	if (uEntitlementsDerLength > 0) {
-        CS_BlobIndex blob;
-        blob.type = BE(CSSLOT_ENTITLEMENTS_DER);
-        blob.offset = BE(uSuperBlobHeaderLength + uCodeDirectorySlotLength + uRequirementsSlotLength+ uEntitlementsSlotLength);
-        arrBlobIndexes.push_back(blob);
-    }
+	if (uDerEntitlementsLength > 0)
+	{
+		CS_BlobIndex blob;
+		blob.type = BE(CSSLOT_DER_ENTITLEMENTS);
+		blob.offset = BE(uSuperBlobHeaderLength + uCodeDirectorySlotLength + uRequirementsSlotLength + uEntitlementsSlotLength);
+		arrBlobIndexes.push_back(blob);
+	}
 	if (uAltnateCodeDirectorySlotLength > 0)
 	{
 		CS_BlobIndex blob;
 		blob.type = BE(CSSLOT_ALTERNATE_CODEDIRECTORIES);
-		blob.offset = BE(uSuperBlobHeaderLength + uCodeDirectorySlotLength + uRequirementsSlotLength + uEntitlementsSlotLength + uEntitlementsDerLength);
+		blob.offset = BE(uSuperBlobHeaderLength + uCodeDirectorySlotLength + uRequirementsSlotLength + uEntitlementsSlotLength + uDerEntitlementsLength);
 		arrBlobIndexes.push_back(blob);
 	}
 	if (uCMSSignatureSlotLength > 0)
 	{
 		CS_BlobIndex blob;
 		blob.type = BE(CSSLOT_SIGNATURESLOT);
-		blob.offset = BE(uSuperBlobHeaderLength + uCodeDirectorySlotLength + uRequirementsSlotLength + uEntitlementsSlotLength + uEntitlementsDerLength + uAltnateCodeDirectorySlotLength);
+		blob.offset = BE(uSuperBlobHeaderLength + uCodeDirectorySlotLength + uRequirementsSlotLength + uEntitlementsSlotLength + uDerEntitlementsLength + uAltnateCodeDirectorySlotLength);
 		arrBlobIndexes.push_back(blob);
 	}
 
@@ -745,7 +551,7 @@ bool ZArchO::BuildCodeSignature(ZSignAsset *pSignAsset, bool bForce, const strin
 	strOutput += strCodeDirectorySlot;
 	strOutput += strRequirementsSlot;
 	strOutput += strEntitlementsSlot;
-	strOutput += strEntitlementsDerFormatSlot;
+	strOutput += strDerEntitlementsSlot;
 	strOutput += strAltnateCodeDirectorySlot;
 	strOutput += strCMSSignatureSlot;
 
@@ -753,6 +559,7 @@ bool ZArchO::BuildCodeSignature(ZSignAsset *pSignAsset, bool bForce, const strin
 	{
 		WriteFile("./.zsign_debug/Requirements.slot.new", strRequirementsSlot);
 		WriteFile("./.zsign_debug/Entitlements.slot.new", strEntitlementsSlot);
+		WriteFile("./.zsign_debug/Entitlements.der.slot.new", strDerEntitlementsSlot);
 		WriteFile("./.zsign_debug/Entitlements.plist.new", strEntitlementsSlot.data() + 8, strEntitlementsSlot.size() - 8);
 		WriteFile("./.zsign_debug/CodeDirectory_SHA1.slot.new", strCodeDirectorySlot);
 		WriteFile("./.zsign_debug/CodeDirectory_SHA256.slot.new", strAltnateCodeDirectorySlot);
@@ -775,7 +582,7 @@ bool ZArchO::Sign(ZSignAsset *pSignAsset, bool bForce, const string &strBundleId
 
 	string strCodeResourcesSHA1;
 	string strCodeResourcesSHA256;
-	if(strCodeResourcesData.empty())
+	if (strCodeResourcesData.empty())
 	{
 		strCodeResourcesSHA1.append(20, 0);
 		strCodeResourcesSHA256.append(32, 0);
@@ -784,7 +591,7 @@ bool ZArchO::Sign(ZSignAsset *pSignAsset, bool bForce, const string &strBundleId
 	{
 		SHASum(strCodeResourcesData, strCodeResourcesSHA1, strCodeResourcesSHA256);
 	}
-	
+
 	string strCodeSignBlob;
 	BuildCodeSignature(pSignAsset, bForce, strBundleId, strInfoPlistSHA1, strInfoPlistSHA256, strCodeResourcesSHA1, strCodeResourcesSHA256, strCodeSignBlob);
 	if (strCodeSignBlob.empty())
@@ -797,7 +604,7 @@ bool ZArchO::Sign(ZSignAsset *pSignAsset, bool bForce, const string &strBundleId
 	if (nSpaceLength < 0)
 	{
 		m_bEnoughSpace = false;
-		ZLog::WarnV(">>> No Enough CodeSignature Space! Length => Now: %d, Need: %d\n", (int)m_uLength - (int)m_uCodeLength, (int)strCodeSignBlob.size());
+		ZLog::WarnV(">>> No Enough CodeSignature Space. Length => Now: %d, Need: %d\n", (int)m_uLength - (int)m_uCodeLength, (int)strCodeSignBlob.size());
 		return false;
 	}
 
@@ -890,8 +697,8 @@ bool ZArchO::InjectDyLib(bool bWeakInject, const char *szDyLibPath, bool &bCreat
 			dylib_command *dlc = (dylib_command *)pLoadCommand;
 			const char *szDyLib = (const char *)(pLoadCommand + BO(dlc->dylib.name.offset));
 			if (0 == strcmp(szDyLib, szDyLibPath))
-			{	
-				if((bWeakInject && (LC_LOAD_WEAK_DYLIB != uLoadType)) || (!bWeakInject && (LC_LOAD_DYLIB != uLoadType)))
+			{
+				if ((bWeakInject && (LC_LOAD_WEAK_DYLIB != uLoadType)) || (!bWeakInject && (LC_LOAD_DYLIB != uLoadType)))
 				{
 					dlc->cmd = BO((uint32_t)(bWeakInject ? LC_LOAD_WEAK_DYLIB : LC_LOAD_DYLIB));
 					ZLog::WarnV(">>> DyLib Load Type Changed! %s -> %s\n", (LC_LOAD_DYLIB == uLoadType) ? "LC_LOAD_DYLIB" : "LC_LOAD_WEAK_DYLIB", bWeakInject ? "LC_LOAD_WEAK_DYLIB" : "LC_LOAD_DYLIB");
@@ -909,7 +716,7 @@ bool ZArchO::InjectDyLib(bool bWeakInject, const char *szDyLibPath, bool &bCreat
 	uint32_t uDylibPathLength = strlen(szDyLibPath);
 	uint32_t uDylibPathPadding = (8 - uDylibPathLength % 8);
 	uint32_t uDyLibCommandSize = sizeof(dylib_command) + uDylibPathLength + uDylibPathPadding;
-	if (m_uLoadCommandsFreeSpace < uDyLibCommandSize)
+	if (m_uLoadCommandsFreeSpace > 0 && m_uLoadCommandsFreeSpace < uDyLibCommandSize) // some bin doesn't have '__text'
 	{
 		ZLog::Error(">>> Can't Find Free Space Of LoadCommands For LC_LOAD_DYLIB Or LC_LOAD_WEAK_DYLIB!\n");
 		return false;
