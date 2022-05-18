@@ -616,7 +616,7 @@ bool ZAppBundle::SignFolder(
 			{
 				string strOldBundleVersion = jvInfoPlist["CFBundleVersion"];
 				jvInfoPlist["CFBundleVersion"] = strBundleVersion;
-				jvInfoPlist["CFBundleShortVersionString"] = strBundleVersion;
+				// jvInfoPlist["CFBundleShortVersionString"] = strBundleVersion;
 				ZLog::PrintV(">>> BundleVersion: %s -> %s\n", strOldBundleVersion.c_str(), strBundleVersion.c_str());
 			}
 
